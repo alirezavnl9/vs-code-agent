@@ -1,0 +1,4 @@
+.env
+/storage/orders.json
+/storage/*.sqlite
+/storage/*.sqlite-*
