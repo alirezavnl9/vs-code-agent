@@ -88,13 +88,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!isset($menu[$id])) {
                 throw new RuntimeException('این محصول در منو موجود نیست.');
             }
+            if (!$menu[$id]['available']) {
+                throw new RuntimeException('این محصول موقتاً موجود نیست.');
+            }
             $quantity = (int)($_SESSION['cart'][$id] ?? 0);
             if ($quantity >= 10) {
                 throw new RuntimeException('حداکثر تعداد هر محصول در سبد خرید ۱۰ عدد است.');
             }
             $_SESSION['cart'][$id] = $quantity + 1;
             $notice = 'به سبد خرید اضافه شد.';
+        } elseif ($action === 'clear_cart') {
+            $_SESSION['cart'] = [];
+            $notice = 'سبد خرید خالی شد.';
         } elseif ($action === 'update_cart') {
+            $removedUnavailableProducts = false;
+            foreach (array_keys($_SESSION['cart']) as $cartProductId) {
+                if (!isset($menu[$cartProductId])) {
+                    unset($_SESSION['cart'][$cartProductId]);
+                    $removedUnavailableProducts = true;
+                }
+            }
             foreach ($menu as $id => $_product) {
                 $quantity = filter_var($_POST['quantity'][$id] ?? 0, FILTER_VALIDATE_INT);
                 if ($quantity === false || $quantity < 0 || $quantity > 10) {
@@ -106,7 +119,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $_SESSION['cart'][$id] = $quantity;
                 }
             }
-            $notice = 'سبد خرید به‌روزرسانی شد.';
+            $notice = $removedUnavailableProducts
+                ? 'سبد به‌روزرسانی شد؛ محصول‌هایی که از منو غیرفعال شده بودند حذف شدند.'
+                : 'سبد خرید به‌روزرسانی شد.';
         } elseif ($action === 'checkout') {
             $page = 'checkout';
             $name = trim((string)($_POST['name'] ?? ''));
@@ -127,9 +142,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('برای ارسال، نشانی کامل (حداقل ۱۰ نویسه) وارد کنید.');
             }
 
+            foreach ($_SESSION['cart'] as $cartProductId => $cartQuantity) {
+                if ((int)$cartQuantity > 0 && !isset($menu[$cartProductId])) {
+                    throw new RuntimeException('یکی از محصولات سبد دیگر در منو فعال نیست؛ سبد را به‌روزرسانی کنید و دوباره سفارش دهید.');
+                }
+            }
+
             $cart = cart_details($menu, $_SESSION['cart']);
+            $cartHasUnavailableProducts = count(array_filter($cart['items'], static fn (array $item): bool => !$item['available'])) > 0;
+            $cartHasHiddenProducts = count(array_filter(
+                $_SESSION['cart'],
+                static fn (int|string $quantity, string|int $id): bool => (int)$quantity > 0 && !isset($menu[$id]),
+                ARRAY_FILTER_USE_BOTH
+            )) > 0;
             if ($cart['items'] === []) {
                 throw new RuntimeException('سبد خرید شما خالی است.');
+            }
+            foreach ($cart['items'] as $item) {
+                if (!$item['available']) {
+                    throw new RuntimeException('«' . $item['name'] . '» موقتاً موجود نیست؛ از سبد حذفش کنید یا بعداً دوباره سفارش دهید.');
+                }
             }
 
             $shipping = $fulfillment === 'delivery' ? $config['delivery_fee'] : 0;
@@ -263,7 +295,8 @@ $paymentStatusLabels = ['paid' => 'پرداخت موفق', 'pending' => 'در ا
                 </fieldset>
                 <label for="address">نشانی برای ارسال <span class="muted">(در صورت انتخاب پیک)</span></label>
                 <textarea id="address" name="address" rows="3" maxlength="500" placeholder="خیابان، کوچه، پلاک و واحد"><?= e((string)($_POST['address'] ?? '')) ?></textarea>
-                <button class="button button-primary full-width" type="submit" <?= $cart['items'] === [] || !$paymentReady ? 'disabled' : '' ?>>پرداخت امن با زرین‌پال <span>←</span></button>
+                <button class="button button-primary full-width" type="submit" <?= $cart['items'] === [] || !$paymentReady || $cartHasUnavailableProducts ? 'disabled' : '' ?>>پرداخت امن با زرین‌پال <span>←</span></button>
+                <?php if ($cartHasUnavailableProducts): ?><p class="form-help">یک یا چند محصول سبد موجود نیست؛ تعدادشان را در سبد خرید صفر کنید.</p><?php endif; ?>
                 <?php if (!$paymentReady): ?>
                     <p class="form-help">برای فعال‌کردن پرداخت، مقدارهای ZARINPAL_MERCHANT_ID و APP_URL را در فایل .env تنظیم کنید.</p>
                 <?php endif; ?>
@@ -311,7 +344,7 @@ $paymentStatusLabels = ['paid' => 'پرداخت موفق', 'pending' => 'در ا
         <div class="section-heading">
             <span class="eyebrow">از منوی نارنج</span>
             <h2>خوشمزه‌ها <em>منتظرن.</em></h2>
-            <p>با دونه‌های تازه و مواد اولیه‌ی درست‌وحسابی آماده می‌شن.</p>
+            <p>از اسپرسوی تازه‌دم تا صبحانه و شیرینی‌های خونگی؛ هرچی دلت بخواد، توی منوی نارنج پیدا می‌شه.</p>
         </div>
         <div class="category-pills" aria-label="دسته‌بندی منو">
             <button class="active" type="button" data-filter="all">همه‌ی خوشمزه‌ها</button>
@@ -329,6 +362,7 @@ $paymentStatusLabels = ['paid' => 'پرداخت موفق', 'pending' => 'در ا
                             <span class="product-placeholder" aria-hidden="true"><?= e($product['emoji']) ?></span>
                         <?php endif; ?>
                         <?php if ($product['badge'] !== ''): ?><span class="product-badge"><?= e($product['badge']) ?></span><?php endif; ?>
+                        <?php if (!$product['available']): ?><span class="sold-out-badge">فعلاً موجود نیست</span><?php endif; ?>
                     </div>
                     <div class="product-info">
                         <div class="product-title"><h3><?= e($product['name']) ?></h3></div>
@@ -339,7 +373,7 @@ $paymentStatusLabels = ['paid' => 'پرداخت موفق', 'pending' => 'در ا
                                 <input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>">
                                 <input type="hidden" name="action" value="add">
                                 <input type="hidden" name="product_id" value="<?= e($product['id']) ?>">
-                                <button class="add-button" type="submit" aria-label="افزودن <?= e($product['name']) ?> به سبد">+</button>
+                                <button class="add-button" type="submit" aria-label="افزودن <?= e($product['name']) ?> به سبد" <?= !$product['available'] ? 'disabled' : '' ?>>+</button>
                             </form>
                         </div>
                     </div>
@@ -355,15 +389,20 @@ $paymentStatusLabels = ['paid' => 'پرداخت موفق', 'pending' => 'در ا
         </div>
         <div class="cart-panel panel">
             <?php if ($cart['items'] === []): ?>
-                <p class="empty-cart">هنوز چیزی انتخاب نکردی؛ از منوی بالا یه چیزی به دلت بشینه.</p>
+                <?php if ($cartHasHiddenProducts): ?>
+                    <div class="empty-cart"><p>یک محصول از سبد دیگر در منو فعال نیست.</p><form method="post" action="index.php"><input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>"><input type="hidden" name="action" value="clear_cart"><button class="button button-outline" type="submit">خالی‌کردن سبد</button></form></div>
+                <?php else: ?>
+                    <p class="empty-cart">هنوز چیزی انتخاب نکردی؛ از منوی بالا یه چیزی به دلت بشینه.</p>
+                <?php endif; ?>
             <?php else: ?>
+                <?php if ($cartHasHiddenProducts): ?><p class="form-help">یک محصول از این سبد دیگر در منو فعال نیست؛ برای حذف آن از سبد، «به‌روزرسانی سبد» را بزن.</p><?php endif; ?>
                 <form method="post" action="index.php">
                     <input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>">
                     <input type="hidden" name="action" value="update_cart">
                     <?php foreach ($cart['items'] as $item): ?>
                         <div class="cart-row">
                             <span class="cart-product-emoji"><?= e($item['emoji']) ?></span>
-                            <span class="cart-product-name"><?= e($item['name']) ?></span>
+                            <span class="cart-product-name"><?= e($item['name']) ?><?= !$item['available'] ? ' · ناموجود' : '' ?></span>
                             <label class="quantity-label" for="qty-<?= e($item['id']) ?>">تعداد</label>
                             <input id="qty-<?= e($item['id']) ?>" class="quantity-input" type="number" name="quantity[<?= e($item['id']) ?>]" min="0" max="10" value="<?= $item['quantity'] ?>">
                             <strong><?= money($item['line_total']) ?> <small>تومان</small></strong>
@@ -373,7 +412,11 @@ $paymentStatusLabels = ['paid' => 'پرداخت موفق', 'pending' => 'در ا
                         <span>جمع کل <strong><?= money($cart['subtotal']) ?> تومان</strong></span>
                         <div class="cart-actions">
                             <button class="button button-outline" type="submit">به‌روزرسانی سبد</button>
-                            <a class="button button-primary" href="index.php?page=checkout">ادامه و پرداخت <span>←</span></a>
+                            <?php if (array_filter($cart['items'], static fn (array $item): bool => !$item['available']) !== []): ?>
+                                <span class="button button-primary" aria-disabled="true">یک محصول ناموجود است</span>
+                            <?php else: ?>
+                                <a class="button button-primary" href="index.php?page=checkout">ادامه و پرداخت <span>←</span></a>
+                            <?php endif; ?>
                         </div>
                     </div>
                 </form>

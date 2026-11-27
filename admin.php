@@ -14,6 +14,7 @@ $config = cafe_config();
 $notice = '';
 $noticeType = 'success';
 $productFormValues = [];
+$editingProductId = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
@@ -74,12 +75,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
+        if ($action === 'update_product') {
+            update_menu_product($_POST);
+            header('Location: admin.php?product_updated=1', true, 303);
+            exit;
+        }
+
+        if ($action === 'toggle_product_availability' || $action === 'toggle_product_visibility') {
+            $productId = trim((string)($_POST['product_id'] ?? ''));
+            $enabled = filter_var($_POST['enabled'] ?? null, FILTER_VALIDATE_INT);
+            if (!in_array($enabled, [0, 1], true)) {
+                throw new RuntimeException('وضعیت جدید محصول معتبر نیست.');
+            }
+            if ($action === 'toggle_product_availability') {
+                update_menu_product_availability($productId, $enabled === 1);
+            } else {
+                update_menu_product_visibility($productId, $enabled === 1);
+            }
+            header('Location: admin.php?product_updated=1', true, 303);
+            exit;
+        }
+
         throw new RuntimeException('درخواست معتبر نیست.');
     } catch (Throwable $exception) {
         $notice = $exception->getMessage();
         $noticeType = 'error';
         if (($_POST['action'] ?? '') === 'add_product') {
             foreach (['name', 'description', 'price', 'category', 'badge', 'photo'] as $key) {
+                if (isset($_POST[$key]) && is_string($_POST[$key])) {
+                    $productFormValues[$key] = $_POST[$key];
+                }
+            }
+        } elseif (($_POST['action'] ?? '') === 'update_product') {
+            $editingProductId = is_string($_POST['id'] ?? null) ? $_POST['id'] : '';
+            foreach (['name', 'description', 'price', 'category', 'badge', 'photo', 'active', 'available'] as $key) {
                 if (isset($_POST[$key]) && is_string($_POST[$key])) {
                     $productFormValues[$key] = $_POST[$key];
                 }
@@ -94,6 +123,9 @@ if (isset($_GET['updated'])) {
 }
 if (isset($_GET['product_added'])) {
     $notice = 'محصول جدید به منو اضافه شد.';
+}
+if (isset($_GET['product_updated'])) {
+    $notice = 'تغییرات محصول ذخیره شد.';
 }
 
 $allowedFilters = ['', 'pending', 'paid', 'preparing', 'ready', 'completed', 'cancelled', 'payment_failed'];
@@ -192,7 +224,7 @@ $nextStatusLabels = ['preparing' => 'شروع آماده‌سازی', 'ready' =>
             <section class="admin-catalog">
                 <div class="admin-catalog-heading"><h2>مدیریت منو</h2><p><?= number_format(count($products)) ?> محصول در منو · افزودن محصول جدید از همین بخش</p></div>
                 <div class="admin-catalog-grid">
-                    <form class="add-product-form panel" method="post" action="admin.php">
+                    <form class="add-product-form panel" method="post" action="admin.php" enctype="multipart/form-data">
                         <h3>افزودن محصول</h3>
                         <input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>">
                         <input type="hidden" name="action" value="add_product">
@@ -212,16 +244,69 @@ $nextStatusLabels = ['preparing' => 'شروع آماده‌سازی', 'ready' =>
                         <input id="product-badge" name="badge" type="text" maxlength="24" value="<?= e($productFormValues['badge'] ?? '') ?>" placeholder="مثلاً جدید">
                         <label for="product-photo">لینک تصویر HTTPS (اختیاری)</label>
                         <input id="product-photo" name="photo" type="url" value="<?= e($productFormValues['photo'] ?? '') ?>" placeholder="https://example.com/product.jpg">
+                        <label for="product-photo-file">یا بارگذاری تصویر (حداکثر ۵ مگابایت؛ بر لینک تصویر اولویت دارد)</label>
+                        <input id="product-photo-file" name="photo_file" type="file" accept="image/jpeg,image/png,image/webp">
                         <button class="button button-primary full-width" type="submit">افزودن به منو <span>+</span></button>
                     </form>
 
                     <div class="admin-product-list panel">
                         <h3>محصولات فعلی</h3>
                         <?php foreach ($products as $product): ?>
-                            <div class="admin-product-row">
+                            <?php $editValues = $editingProductId === $product['id'] ? $productFormValues : []; ?>
+                            <div class="admin-product-row <?= !$product['active'] ? 'product-hidden' : '' ?>">
                                 <span class="admin-product-thumb"><?php if ($product['photo'] !== ''): ?><img src="<?= e($product['photo']) ?>" alt="" loading="lazy"><?php else: ?><?= e($product['emoji']) ?><?php endif; ?></span>
-                                <span><strong class="admin-product-name"><?= e($product['name']) ?></strong><small class="admin-product-meta"><?= e(cafe_categories()[$product['category']] ?? $product['category']) ?><?= $product['badge'] !== '' ? ' · ' . e($product['badge']) : '' ?></small></span>
+                                <span><strong class="admin-product-name"><?= e($product['name']) ?></strong><small class="admin-product-meta"><?= e(cafe_categories()[$product['category']] ?? $product['category']) ?><?= $product['badge'] !== '' ? ' · ' . e($product['badge']) : '' ?> · <?= !$product['active'] ? 'پنهان از منو' : ($product['available'] ? 'موجود' : 'ناموجود') ?></small></span>
                                 <strong class="admin-product-price"><?= money($product['price']) ?> تومان</strong>
+                                <div class="admin-product-details">
+                                    <details <?= $editingProductId === $product['id'] ? 'open' : '' ?>>
+                                        <summary>ویرایش مشخصات</summary>
+                                        <form class="edit-product-form" method="post" action="admin.php" enctype="multipart/form-data">
+                                            <input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>">
+                                            <input type="hidden" name="action" value="update_product">
+                                            <input type="hidden" name="id" value="<?= e($product['id']) ?>">
+                                            <label for="name-<?= e($product['id']) ?>">نام محصول</label>
+                                            <input id="name-<?= e($product['id']) ?>" name="name" type="text" required minlength="2" maxlength="80" value="<?= e($editValues['name'] ?? $product['name']) ?>">
+                                            <label for="description-<?= e($product['id']) ?>">توضیحات</label>
+                                            <textarea id="description-<?= e($product['id']) ?>" name="description" rows="2" required minlength="3" maxlength="240"><?= e($editValues['description'] ?? $product['description']) ?></textarea>
+                                            <label for="price-<?= e($product['id']) ?>">قیمت (تومان)</label>
+                                            <input id="price-<?= e($product['id']) ?>" name="price" type="text" inputmode="numeric" pattern="[0-9۰-۹٠-٩٬, ]{1,15}" maxlength="15" required value="<?= e($editValues['price'] ?? (string)$product['price']) ?>">
+                                            <label for="category-<?= e($product['id']) ?>">دسته‌بندی</label>
+                                            <select id="category-<?= e($product['id']) ?>" name="category" required>
+                                                <?php foreach (cafe_categories() as $categoryId => $categoryName): ?>
+                                                    <option value="<?= e($categoryId) ?>" <?= ($editValues['category'] ?? $product['category']) === $categoryId ? 'selected' : '' ?>><?= e($categoryName) ?></option>
+                                                <?php endforeach; ?>
+                                            </select>
+                                            <label for="badge-<?= e($product['id']) ?>">برچسب</label>
+                                            <input id="badge-<?= e($product['id']) ?>" name="badge" type="text" maxlength="24" value="<?= e($editValues['badge'] ?? $product['badge']) ?>">
+                                            <label for="photo-<?= e($product['id']) ?>">لینک تصویر HTTPS (خالی = تصویر فعلی)</label>
+                                            <input id="photo-<?= e($product['id']) ?>" name="photo" type="text" value="<?= e($editValues['photo'] ?? $product['photo']) ?>">
+                                            <label for="photo-file-<?= e($product['id']) ?>">جایگزینی تصویر (حداکثر ۵ مگابایت)</label>
+                                            <input id="photo-file-<?= e($product['id']) ?>" name="photo_file" type="file" accept="image/jpeg,image/png,image/webp">
+                                            <div class="product-flags">
+                                                <label><input type="hidden" name="active" value="0"><input type="checkbox" name="active" value="1" <?= ($editValues['active'] ?? (int)$product['active']) == 1 ? 'checked' : '' ?>> نمایش در منو</label>
+                                                <label><input type="hidden" name="available" value="0"><input type="checkbox" name="available" value="1" <?= ($editValues['available'] ?? (int)$product['available']) == 1 ? 'checked' : '' ?>> موجود برای سفارش</label>
+                                                <?php if ($product['photo'] !== ''): ?><label><input type="checkbox" name="remove_photo" value="1"> حذف تصویر فعلی</label><?php endif; ?>
+                                            </div>
+                                            <button class="button button-primary full-width" type="submit">ذخیره تغییرات</button>
+                                        </form>
+                                    </details>
+                                </div>
+                                <div class="product-admin-actions">
+                                    <form method="post" action="admin.php">
+                                        <input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>">
+                                        <input type="hidden" name="action" value="toggle_product_availability">
+                                        <input type="hidden" name="product_id" value="<?= e($product['id']) ?>">
+                                        <input type="hidden" name="enabled" value="<?= $product['available'] ? '0' : '1' ?>">
+                                        <button class="button button-outline" type="submit"><?= $product['available'] ? 'اتمام موجودی' : 'موجود شد' ?></button>
+                                    </form>
+                                    <form method="post" action="admin.php">
+                                        <input type="hidden" name="csrf" value="<?= e($_SESSION['csrf']) ?>">
+                                        <input type="hidden" name="action" value="toggle_product_visibility">
+                                        <input type="hidden" name="product_id" value="<?= e($product['id']) ?>">
+                                        <input type="hidden" name="enabled" value="<?= $product['active'] ? '0' : '1' ?>">
+                                        <button class="button button-outline" type="submit"><?= $product['active'] ? 'پنهان‌کردن' : 'نمایش‌دادن' ?></button>
+                                    </form>
+                                </div>
                             </div>
                         <?php endforeach; ?>
                     </div>

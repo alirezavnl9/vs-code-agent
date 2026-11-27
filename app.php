@@ -35,6 +35,7 @@ function cafe_menu(): array
             'emoji' => $row['emoji'],
             'category' => $row['category'],
             'photo' => $row['photo'],
+            'available' => (bool)$row['available'],
         ];
     }
     return $products;
@@ -108,6 +109,102 @@ function seed_menu_products(PDO $pdo): void
 
 function add_menu_product(array $product): void
 {
+    $data = validate_menu_product($product);
+    $photoFile = $_FILES['photo_file'] ?? [];
+    $hasUploadedImage = is_array($photoFile) && ($photoFile['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK;
+    $data['photo'] = store_product_image($photoFile, $data['photo']);
+    $pdo = database();
+    try {
+        $statement = $pdo->prepare(
+            'INSERT INTO menu_products (id, name, description, price, category, photo, emoji, badge, active, available, sort_order, created_at)
+             VALUES (:id, :name, :description, :price, :category, :photo, :emoji, :badge, 1, 1, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM menu_products), :created_at)'
+        );
+        $statement->execute([
+            ':id' => 'product_' . bin2hex(random_bytes(6)),
+            ':name' => $data['name'],
+            ':description' => $data['description'],
+            ':price' => $data['price'],
+            ':category' => $data['category'],
+            ':photo' => $data['photo'],
+            ':emoji' => $data['emoji'],
+            ':badge' => $data['badge'],
+            ':created_at' => date(DATE_ATOM),
+        ]);
+    } catch (Throwable $exception) {
+        if ($hasUploadedImage) {
+            delete_local_product_image($data['photo']);
+        }
+        throw $exception;
+    }
+}
+
+function update_menu_product(array $product): void
+{
+    $id = product_form_value($product, 'id');
+    if (!preg_match('/^(?:[a-z0-9-]{1,60}|product_[a-f0-9]{12})$/', $id)) {
+        throw new RuntimeException('شناسه محصول معتبر نیست.');
+    }
+
+    $existingStatement = database()->prepare('SELECT * FROM menu_products WHERE id = :id');
+    $existingStatement->execute([':id' => $id]);
+    $existing = $existingStatement->fetch();
+    if ($existing === false) {
+        throw new RuntimeException('محصول موردنظر پیدا نشد.');
+    }
+
+    $data = validate_menu_product($product);
+    $active = filter_var($product['active'] ?? '0', FILTER_VALIDATE_INT);
+    $available = filter_var($product['available'] ?? '0', FILTER_VALIDATE_INT);
+    if (!in_array($active, [0, 1], true) || !in_array($available, [0, 1], true)) {
+        throw new RuntimeException('وضعیت نمایش یا موجودی محصول معتبر نیست.');
+    }
+    $existingPhoto = (string)$existing['photo'];
+    $photoFile = $_FILES['photo_file'] ?? [];
+    $newPhoto = store_product_image($photoFile, $data['photo']);
+    $hasReplacementImage = is_array($photoFile) && ($photoFile['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK;
+    $removePhoto = $newPhoto === ''
+        && filter_var($product['remove_photo'] ?? '0', FILTER_VALIDATE_INT) === 1;
+    $data['photo'] = $removePhoto ? '' : ($newPhoto !== '' ? $newPhoto : $existingPhoto);
+
+    try {
+        $statement = database()->prepare(
+            'UPDATE menu_products
+             SET name = :name, description = :description, price = :price, category = :category,
+                 photo = :photo, emoji = :emoji, badge = :badge, active = :active, available = :available
+             WHERE id = :id'
+        );
+        $statement->execute([
+            ':name' => $data['name'],
+            ':description' => $data['description'],
+            ':price' => $data['price'],
+            ':category' => $data['category'],
+            ':photo' => $data['photo'],
+            ':emoji' => $data['emoji'],
+            ':badge' => $data['badge'],
+            ':active' => $active,
+            ':available' => $available,
+            ':id' => $id,
+        ]);
+    } catch (Throwable $exception) {
+        if ($hasReplacementImage) {
+            delete_local_product_image($newPhoto);
+        }
+        throw $exception;
+    }
+    if ($removePhoto && is_local_product_photo($existingPhoto)) {
+        if (!delete_local_product_image($existingPhoto)) {
+            throw new RuntimeException('محصول ذخیره شد اما حذف فایل تصویر قبلی انجام نشد.');
+        }
+    }
+    if ($hasReplacementImage && is_local_product_photo($existingPhoto) && $existingPhoto !== $newPhoto) {
+        if (!delete_local_product_image($existingPhoto)) {
+            throw new RuntimeException('محصول و تصویر جدید ذخیره شدند اما حذف تصویر قبلی انجام نشد.');
+        }
+    }
+}
+
+function validate_menu_product(array $product): array
+{
     $categories = cafe_categories();
     $name = product_form_value($product, 'name');
     $description = product_form_value($product, 'description');
@@ -133,29 +230,101 @@ function add_menu_product(array $product): void
         throw new RuntimeException('برچسب محصول حداکثر ۲۴ نویسه باشد.');
     }
     if ($photo !== '') {
-        $scheme = parse_url($photo, PHP_URL_SCHEME);
-        if (filter_var($photo, FILTER_VALIDATE_URL) === false || $scheme !== 'https') {
-            throw new RuntimeException('نشانی تصویر باید یک لینک معتبر HTTPS باشد.');
+        if (is_local_product_photo($photo)) {
+            $localPath = __DIR__ . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $photo);
+            if (!is_file($localPath)) {
+                throw new RuntimeException('فایل تصویر داخلی محصول پیدا نشد.');
+            }
+        } else {
+            $scheme = parse_url($photo, PHP_URL_SCHEME);
+            if (filter_var($photo, FILTER_VALIDATE_URL) === false || $scheme !== 'https') {
+                throw new RuntimeException('نشانی تصویر باید یک لینک معتبر HTTPS باشد.');
+            }
         }
     }
 
     $icons = ['coffee' => '☕', 'drink' => '🥤', 'food' => '🥪', 'dessert' => '🍰'];
-    $pdo = database();
-    $statement = $pdo->prepare(
-        'INSERT INTO menu_products (id, name, description, price, category, photo, emoji, badge, active, sort_order, created_at)
-         VALUES (:id, :name, :description, :price, :category, :photo, :emoji, :badge, 1, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM menu_products), :created_at)'
-    );
-    $statement->execute([
-        ':id' => 'product_' . bin2hex(random_bytes(6)),
-        ':name' => $name,
-        ':description' => $description,
-        ':price' => $price,
-        ':category' => $category,
-        ':photo' => $photo,
-        ':emoji' => $icons[$category],
-        ':badge' => $badge,
-        ':created_at' => date(DATE_ATOM),
-    ]);
+    return ['name' => $name, 'description' => $description, 'price' => $price, 'category' => $category, 'photo' => $photo, 'emoji' => $icons[$category], 'badge' => $badge];
+}
+
+function is_local_product_photo(string $photo): bool
+{
+    return preg_match('/^uploads\\/products\\/[a-f0-9]{32}\\.(?:jpg|png|webp)$/', $photo) === 1;
+}
+
+function delete_local_product_image(string $photo): bool
+{
+    if (!is_local_product_photo($photo)) {
+        return true;
+    }
+    $path = __DIR__ . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $photo);
+    return !is_file($path) || unlink($path);
+}
+
+function store_product_image(mixed $upload, string $photoUrl): string
+{
+    if (!is_array($upload)) {
+        throw new RuntimeException('اطلاعات فایل تصویر معتبر نیست.');
+    }
+    $error = $upload['error'] ?? UPLOAD_ERR_NO_FILE;
+    if ($error === UPLOAD_ERR_NO_FILE) {
+        return $photoUrl;
+    }
+    if ($error !== UPLOAD_ERR_OK || !isset($upload['tmp_name'], $upload['size'])) {
+        throw new RuntimeException('بارگذاری تصویر انجام نشد؛ دوباره تلاش کنید.');
+    }
+    if (!is_int($upload['error']) || !is_int($upload['size'])) {
+        throw new RuntimeException('اطلاعات فایل تصویر معتبر نیست.');
+    }
+    if ((int)$upload['size'] <= 0 || (int)$upload['size'] > 5 * 1024 * 1024) {
+        throw new RuntimeException('حجم تصویر باید حداکثر ۵ مگابایت باشد.');
+    }
+    if (!is_string($upload['tmp_name']) || !is_uploaded_file($upload['tmp_name'])) {
+        throw new RuntimeException('فایل بارگذاری‌شده معتبر نیست.');
+    }
+    if (!extension_loaded('gd') || !class_exists('finfo')) {
+        throw new RuntimeException('افزونه‌های GD و fileinfo برای بارگذاری امن تصویر لازم هستند.');
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime = $finfo->file((string)$upload['tmp_name']);
+    $formats = ['image/jpeg' => ['jpg', IMAGETYPE_JPEG], 'image/png' => ['png', IMAGETYPE_PNG], 'image/webp' => ['webp', IMAGETYPE_WEBP]];
+    if (!isset($formats[$mime])) {
+        throw new RuntimeException('فرمت تصویر باید JPG، PNG یا WebP باشد.');
+    }
+    $imageInfo = getimagesize((string)$upload['tmp_name']);
+    if ($imageInfo === false || $imageInfo[2] !== $formats[$mime][1] || $imageInfo[0] > 6000 || $imageInfo[1] > 6000 || $imageInfo[0] * $imageInfo[1] > 20000000) {
+        throw new RuntimeException('ابعاد یا محتوای فایل تصویر معتبر نیست.');
+    }
+    $contents = file_get_contents($upload['tmp_name']);
+    $image = $contents === false ? false : imagecreatefromstring($contents);
+    if ($image === false) {
+        throw new RuntimeException('خواندن فایل تصویر ممکن نشد.');
+    }
+
+    $extension = $formats[$mime][0];
+    $encoder = ['image/jpeg' => 'imagejpeg', 'image/png' => 'imagepng', 'image/webp' => 'imagewebp'][$mime];
+    if (!function_exists($encoder)) {
+        imagedestroy($image);
+        throw new RuntimeException('پشتیبانی از این فرمت تصویر در PHP فعال نیست.');
+    }
+    $filename = bin2hex(random_bytes(16)) . '.' . $extension;
+    $directory = __DIR__ . '/uploads/products';
+    if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
+        imagedestroy($image);
+        throw new RuntimeException('پوشه‌ی بارگذاری تصویر در دسترس نیست.');
+    }
+    $destination = $directory . '/' . $filename;
+    $saved = match ($mime) {
+        'image/jpeg' => imagejpeg($image, $destination, 88),
+        'image/png' => imagepng($image, $destination, 6),
+        'image/webp' => imagewebp($image, $destination, 85),
+    };
+    imagedestroy($image);
+    if (!$saved) {
+        throw new RuntimeException('ذخیره‌ی تصویر محصول انجام نشد.');
+    }
+    return 'uploads/products/' . $filename;
 }
 
 function product_form_value(array $product, string $key): string
@@ -175,6 +344,32 @@ function list_menu_products(): array
         $row['active'] = (bool)$row['active'];
         return $row;
     }, $statement->fetchAll());
+}
+
+function update_menu_product_availability(string $id, bool $available): void
+{
+    $statement = database()->prepare('UPDATE menu_products SET available = :available WHERE id = :id');
+    $statement->execute([':available' => $available ? 1 : 0, ':id' => $id]);
+    if ($statement->rowCount() !== 1) {
+        $exists = database()->prepare('SELECT 1 FROM menu_products WHERE id = :id');
+        $exists->execute([':id' => $id]);
+        if ($exists->fetchColumn() === false) {
+            throw new RuntimeException('محصول موردنظر پیدا نشد.');
+        }
+    }
+}
+
+function update_menu_product_visibility(string $id, bool $active): void
+{
+    $statement = database()->prepare('UPDATE menu_products SET active = :active WHERE id = :id');
+    $statement->execute([':active' => $active ? 1 : 0, ':id' => $id]);
+    if ($statement->rowCount() !== 1) {
+        $exists = database()->prepare('SELECT 1 FROM menu_products WHERE id = :id');
+        $exists->execute([':id' => $id]);
+        if ($exists->fetchColumn() === false) {
+            throw new RuntimeException('محصول موردنظر پیدا نشد.');
+        }
+    }
 }
 
 function cart_details(array $menu, array $cart): array
@@ -198,6 +393,7 @@ function cart_details(array $menu, array $cart): array
             'price' => $product['price'],
             'quantity' => $quantity,
             'line_total' => $lineTotal,
+            'available' => (bool)($product['available'] ?? true),
         ];
         $subtotal += $lineTotal;
     }
@@ -356,6 +552,10 @@ function database(): PDO
             created_at TEXT NOT NULL
         )'
     );
+    $menuColumns = array_column($pdo->query('PRAGMA table_info(menu_products)')->fetchAll(), 'name');
+    if (!in_array('available', $menuColumns, true)) {
+        $pdo->exec('ALTER TABLE menu_products ADD COLUMN available INTEGER NOT NULL DEFAULT 1');
+    }
     $pdo->exec('CREATE INDEX IF NOT EXISTS idx_menu_products_order ON menu_products(active, sort_order)');
     seed_menu_products($pdo);
     migrate_legacy_orders($pdo);
